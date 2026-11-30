@@ -56,3 +56,29 @@ jobs:
           context: frontend                   # folder with the nginx Dockerfile
           push: true
           tags: ${{ secrets.DOCKERHUB_USERNAME }}/pollbox-frontend:github-${{ github.sha }}   # same tag style as the others
+    # update-config: after the images are pushed, write the new tag into pollbox-config (the CD repo)
+  update-config:
+    needs: build-push            # runs only if build-push succeeded, so the images exist
+    runs-on: ubuntu-latest
+    steps:
+      # put the deploy key where ssh looks for it (this runner is thrown away after the job)
+      - name: Prepare SSH
+        env:
+          KEY: ${{ secrets.CONFIG_DEPLOY_KEY }}   # the secret goes through an env var, never printed
+        run: |
+          mkdir -p ~/.ssh
+          echo "$KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan github.com >> ~/.ssh/known_hosts
+
+      # clone the config repo, change only the tag line, push
+      - name: Set the new tag
+        run: |
+          git clone git@github.com:midoyondaime/pollbox-config.git
+          cd pollbox-config
+          sed -i "s|^  tag: .*|  tag: github-${GITHUB_SHA}|" pollbox/values.yaml
+          git diff                      # shows in the log exactly what changed
+          git config user.name "pollbox-ci"
+          git config user.email "pollbox-ci@users.noreply.github.com"
+          git commit -am "release: image tag ${GITHUB_SHA::7} (from CI)"
+          git push
