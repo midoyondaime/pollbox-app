@@ -16,8 +16,33 @@ import json
 import psycopg2
 # The Redis client.
 import redis
+# Prometheus client: metric types, and a tiny built-in web server that serves /metrics.
+from prometheus_client import start_http_server, Counter, Gauge
 
 
+# ---- METRICS ----------------------------------------------------------------
+# OVERVIEW: one counter (votes handled, by result) and one gauge (votes waiting in Redis).
+
+# Counter: votes processed by the worker; label "result" is "ok" or "error".
+VOTES = Counter("pollbox_worker_votes_total", "Votes processed by the worker", ["result"])
+# Create both label values now, so each series exists from 0 (rate() and increase() need the series to exist).
+VOTES.labels("ok")
+VOTES.labels("error")
+# Gauge: current number of votes waiting in the Redis list "votes".
+QUEUE_DEPTH = Gauge("pollbox_queue_depth", "Votes waiting in the Redis list 'votes'")
+
+
+# Read the queue length; called by Prometheus' scrape, not by the loop.
+def queue_depth(r):
+    # Redis may be down: do not crash the scrape.
+    try:
+        # LLEN = length of the list "votes".
+        return r.llen("votes")
+    # Any Redis error...
+    except Exception:
+        # ...becomes NaN ("no value"), instead of failing the whole /metrics page.
+        return float("nan")
+# -----------------------------------------------------------------------------
 # Open a new connection to Postgres using the environment variables.
 def get_conn():
     # Return the connection object.
@@ -38,6 +63,11 @@ def main():
     # Connect to Redis (6379 is its default port).
     # r = redis.Redis(host=os.environ["REDIS_HOST"], port=6379)
     r = redis.Redis(host=os.environ["REDIS_HOST"], port=6379, socket_timeout=15)    # flush=True makes the line appear in the container logs immediately.
+    # Tell the gauge how to read the queue: it calls this function at every scrape.
+    QUEUE_DEPTH.set_function(lambda: queue_depth(r))
+    # Start the /metrics web server on port 8001, in a background thread.
+
+    start_http_server(8001)
     print("worker started, waiting for votes", flush=True)
     # Run forever.
     while True:
@@ -68,10 +98,14 @@ def main():
                 conn.close()
             # Log the success.
             print("vote stored for option", vote["option_id"], flush=True)
+            # Count one vote stored successfully.
+            VOTES.labels("ok").inc()
         # Something went wrong (bad JSON, database down, unknown option...).
         except Exception as exc:
             # Log it with the raw vote, so it can be investigated.
             print("could not store vote", raw, exc, flush=True)
+            # Count one vote that failed.
+            VOTES.labels("error").inc()
             # Wait a second before the next attempt, so an outage doesn't spin the CPU.
             time.sleep(1)
 

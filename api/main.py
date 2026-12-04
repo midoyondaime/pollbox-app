@@ -26,6 +26,12 @@ from fastapi import Query                       # add next to the other fastapi 
 # Pydantic: describes and validates the JSON bodies the API accepts.
 from pydantic import BaseModel
 
+# Standard library: a precise clock to time each request.
+import time
+# FastAPI: the request object (for the middleware) and a plain response (for /metrics).
+from fastapi import Request, Response
+# Prometheus client: metric types, plus the text serialiser and its content type.
+from prometheus_client import Counter, Histogram, generate_latest, CONTENT_TYPE_LATEST
 
 
 # Open a new connection to Postgres using the environment variables.
@@ -74,6 +80,56 @@ async def lifespan(app):
 # Create the application and attach the startup code.
 app = FastAPI(lifespan=lifespan)
 
+# ---- METRICS ----------------------------------------------------------------
+# OVERVIEW: every HTTP request is counted and timed by a middleware, labelled by
+# method, ROUTE TEMPLATE (not the raw URL) and status. /metrics exposes it all.
+
+# Counter: total requests; it only goes up. 3 labels = 3 dimensions of the series.
+REQUESTS = Counter("pollbox_http_requests_total", "HTTP requests", ["method", "route", "status"])
+# Histogram: how long requests took, in seconds; buckets are the upper bounds of each slice.
+LATENCY = Histogram(
+    "pollbox_http_request_duration_seconds", "HTTP request duration",
+    # 8 buckets from 10 ms to 2.5 s: wide enough for this small API; +Inf is added automatically.
+    ["method", "route"], buckets=(0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5),
+)
+# Counter: votes accepted (202) and pushed to Redis; compare later with votes stored by the worker.
+VOTES_QUEUED = Counter("pollbox_votes_queued_total", "Votes accepted and queued in Redis")
+
+
+# Run this function around every request.
+@app.middleware("http")
+async def metrics_middleware(request: Request, call_next):
+    # Do not measure the scrapes themselves: they would pollute the numbers.
+    if request.url.path == "/metrics":
+        return await call_next(request)
+    # Start the stopwatch.
+    start = time.perf_counter()
+    # Assume failure; overwritten if the handler returns normally.
+    status = "500"
+    try:
+        # Let FastAPI run the real handler.
+        response = await call_next(request)
+        # Remember the real status code as text (labels are strings).
+        status = str(response.status_code)
+        # Hand the response back to the client.
+        return response
+    finally:
+        # Runs on success AND on a crash, so errors are counted too.
+        route = request.scope.get("route")
+        # The template, e.g. "/polls/{poll_id}"; unknown URLs share ONE label so scanners cannot create series.
+        path = route.path if route else "unmatched"
+        # Count the request.
+        REQUESTS.labels(request.method, path, status).inc()
+        # Record how long it took.
+        LATENCY.labels(request.method, path).observe(time.perf_counter() - start)
+
+
+# The endpoint Prometheus scrapes; hidden from the OpenAPI docs.
+@app.get("/metrics", include_in_schema=False)
+def metrics():
+    # Serialise every registered metric in the text format Prometheus reads.
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+# -----------------------------------------------------------------------------
 
 # Register the function below as the handler for GET /health.
 @app.get("/health")
@@ -245,5 +301,7 @@ def vote(poll_id: int, body: VoteIn):
         raise HTTPException(status_code=404, detail="option not found in this poll")
     # Put the vote at the left end of the Redis list "votes" (the worker will read it from the other end).
     get_redis().lpush("votes", json.dumps({"option_id": body.option_id}))
+        # One more vote accepted and queued.
+    VOTES_QUEUED.inc()
     # Answer right away: the vote is accepted, not yet counted.
     return {"status": "accepted"}
